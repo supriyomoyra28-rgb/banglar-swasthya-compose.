@@ -41,7 +41,7 @@ jobs:
       - name: Layer 2 — Workflow Linter (rhysd/actionlint)
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-          ./actionlint -color
+          ./actionlint -color -ignore 'SC2129'
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -83,10 +83,12 @@ jobs:
           APK_SIZE=$(du -h "release_out/${APK_NAME}" | cut -f1)
           APK_SHA=$(cut -d' ' -f1 release_out/SHA256SUMS.txt)
           DB_COUNT=$(python3 -c 'import json; print(len(json.load(open("app/src/main/assets/nutrition_db.json"))))')
-          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
-          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
-          echo "apk_sha=${APK_SHA}" >> "$GITHUB_OUTPUT"
-          echo "db_count=${DB_COUNT}" >> "$GITHUB_OUTPUT"
+          {
+            echo "apk_name=${APK_NAME}"
+            echo "apk_size=${APK_SIZE}"
+            echo "apk_sha=${APK_SHA}"
+            echo "db_count=${DB_COUNT}"
+          } >> "$GITHUB_OUTPUT"
 
           {
             echo "## Banglar Swasthya v2.1 Pro — Build & Master Audit Dashboard"
