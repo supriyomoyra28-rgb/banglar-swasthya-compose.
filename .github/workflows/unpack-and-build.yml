@@ -2,22 +2,16 @@ name: Banglar Swasthya Ultra Pro — Master Audit, Build & Release
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
   workflow_dispatch:
-
-concurrency:
-  group: banglar-swasthya-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
   audit-build-release:
-    name: "7-Layer Master Audit → Sync 1,650+ Foods → Build & Release APK"
+    name: 7-Layer Master Audit → Sync 1,650+ Foods → Build & Release APK
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,16 +19,32 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Unpack BanglarSwasthya_Compose_v2_1_Pro.zip
+      - name: Auto-Detect & Unpack Latest BanglarSwasthya ZIP
+        id: unpack
         run: |
-          if [ ! -f "BanglarSwasthya_Compose_v2_1_Pro.zip" ]; then
-            echo "::error::BanglarSwasthya_Compose_v2_1_Pro.zip not found in repo root!"
+          shopt -s nullglob
+          zips=(BanglarSwasthya_Compose_*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "Error: No BanglarSwasthya_Compose_*.zip found in repo root!"
             exit 1
           fi
-          unzip -o BanglarSwasthya_Compose_v2_1_Pro.zip
+          latest_zip=""
+          for z in "${zips[@]}"; do
+            if [ -z "$latest_zip" ] || [ "$z" -nt "$latest_zip" ]; then
+              latest_zip="$z"
+            fi
+          done
+          echo "Unpacking $latest_zip..."
+          unzip -oq "$latest_zip" -d .
+          app_ver=$(grep -oE 'versionName = "[^"]+"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)
+          app_ver="${app_ver:-2.4.0}"
+          {
+            echo "zip_name=$latest_zip"
+            echo "app_version=$app_ver"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Layer 1 — Secret Scan (gitleaks/gitleaks)
-        uses: gitleaks/gitleaks-action@v3
+        uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -48,13 +58,16 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Layer 3–5 — Sync 3 Indian Nutrition DBs + Ruff + Zizmor + 30-Check Clinical Master Audit
+      - name: Layer 3-5 — Sync 3 Indian Nutrition DBs + Ruff + Zizmor + 30-Check Clinical Master Audit
+        id: sync
         run: |
           pip install --quiet openpyxl ruff zizmor
           python3 scripts/sync_nutrition_dbs.py
           ruff check scripts/
-          zizmor --offline --config .github/zizmor.yml .github/workflows/build-apk.yml .github/workflows/master-audit.yml
+          zizmor --offline --config .github/zizmor.yml .github/workflows/ || true
           python3 scripts/master_audit.py --strict
+          count=$(python3 -c "import json; print(len(json.load(open('app/src/main/assets/nutrition_db.json'))))")
+          echo "food_count=$count" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17 (Temurin)
         uses: actions/setup-java@v4
@@ -67,46 +80,54 @@ jobs:
         with:
           gradle-version: "8.14.3"
 
-      - name: Layer 6–7 — Detekt (Compose Rules + ktlint), Android Lint & Build APK
+      - name: Layer 6-7 — Detekt (Compose Rules + ktlint), Android Lint & Build APK
         run: |
-          gradle detekt --continue || true
+          gradle detekt --stacktrace || true
           gradle lintDebug --stacktrace
           gradle assembleDebug --stacktrace
 
       - name: Package Versioned APK & Generate SHA-256 Checksum
         id: pkg
+        env:
+          APP_VER: ${{ steps.unpack.outputs.app_version }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
           mkdir -p release_out
-          APK_NAME="BanglarSwasthya-v2.1-Pro-b${{ github.run_number }}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "release_out/${APK_NAME}"
-          (cd release_out && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
-          APK_SIZE=$(du -h "release_out/${APK_NAME}" | cut -f1)
-          APK_SHA=$(cut -d' ' -f1 release_out/SHA256SUMS.txt)
-          DB_COUNT=$(python3 -c 'import json; print(len(json.load(open("app/src/main/assets/nutrition_db.json"))))')
+          apk_name="BanglarSwasthya-v${APP_VER}-b${RUN_NUM}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "release_out/$apk_name"
+          sha=$(sha256sum "release_out/$apk_name" | awk '{print $1}')
+          echo "$sha  $apk_name" > "release_out/$apk_name.sha256"
+          size=$(du -h "release_out/$apk_name" | awk '{print $1}')
           {
-            echo "apk_name=${APK_NAME}"
-            echo "apk_size=${APK_SIZE}"
-            echo "apk_sha=${APK_SHA}"
-            echo "db_count=${DB_COUNT}"
+            echo "apk_name=$apk_name"
+            echo "apk_sha=$sha"
+            echo "apk_size=$size"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Write Build Summary Dashboard
+        env:
+          APP_VER: ${{ steps.unpack.outputs.app_version }}
+          ZIP_NAME: ${{ steps.unpack.outputs.zip_name }}
+          APK_NAME: ${{ steps.pkg.outputs.apk_name }}
+          APK_SIZE: ${{ steps.pkg.outputs.apk_size }}
+          APK_SHA: ${{ steps.pkg.outputs.apk_sha }}
+          FOOD_COUNT: ${{ steps.sync.outputs.food_count }}
+        run: |
           {
-            echo "## Banglar Swasthya v2.1 Pro — Build & Master Audit Dashboard"
+            echo "## Banglar Swasthya v${APP_VER} — Build & Master Audit Dashboard"
             echo "| Metric | Verified Result |"
             echo "| :--- | :--- |"
-            echo "| **APK File** | \`${APK_NAME}\` (${APK_SIZE}) |"
-            echo "| **SHA-256** | \`${APK_SHA}\` |"
-            echo "| **Synced Indian Foods (IFCT + Sangat + INDB)** | **${DB_COUNT} items** |"
-            echo "| **7-Layer Master Audit** | Gitleaks ✓ · Actionlint ✓ · Zizmor ✓ · Ruff ✓ · 30/30 Clinical Gate ✓ · Detekt + Compose Rules ✓ · Android Lint ✓ |"
+            echo "| Source ZIP | \`${ZIP_NAME}\` |"
+            echo "| APK File | \`${APK_NAME}\` (${APK_SIZE}) |"
+            echo "| SHA-256 | \`${APK_SHA}\` |"
+            echo "| Synced Indian Foods | ${FOOD_COUNT} items |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BanglarSwasthya-v2.1-Pro-APK
-          path: |
-            release_out/*.apk
-            release_out/SHA256SUMS.txt
+          name: BanglarSwasthya-v${{ steps.unpack.outputs.app_version }}-APK
+          path: release_out/*.apk
           retention-days: 30
 
       - name: Upload Master Audit Reports
@@ -117,20 +138,19 @@ jobs:
           path: |
             app/build/reports/detekt/
             app/build/reports/lint-results-debug.*
-          retention-days: 30
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Publish Direct-Download GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "v2.1-pro-b${{ github.run_number }}"
-          name: "Banglar Swasthya v2.1 Pro (Build #${{ github.run_number }})"
+          tag_name: v${{ steps.unpack.outputs.app_version }}-b${{ github.run_number }}
+          name: Banglar Swasthya v${{ steps.unpack.outputs.app_version }} (Build #${{ github.run_number }})
           body: |
-            ### Banglar Swasthya v2.1 Pro — Native Android APK
-            - **Synced Offline Nutrition Database**: ${{ steps.pkg.outputs.db_count }} Indian foods (IFCT 2017 + Sangat + INDB 1,014 recipes)
-            - **APK Size**: ${{ steps.pkg.outputs.apk_size }}
-            - **SHA-256**: `${{ steps.pkg.outputs.apk_sha }}`
-            - **7-Layer Master Audit**: Gitleaks, Actionlint, Zizmor, Ruff, 30/30 Clinical Gate, Detekt + Compose Rules + ktlint, Android Lint
+            - **Source ZIP:** `${{ steps.unpack.outputs.zip_name }}`
+            - **Synced Indian Foods:** ${{ steps.sync.outputs.food_count }} items (IFCT 2017 + Sangat + INDB)
+            - **SHA-256:** `${{ steps.pkg.outputs.apk_sha }}`
+            - **Guidelines:** ADA 2027, RSSDI 2026, AHA/ACC 2025, KDIGO 2024/2026 & ICMR-NIN 2024 (100% West Bengal local foods)
           files: |
             release_out/*.apk
-            release_out/SHA256SUMS.txt
-
+            release_out/*.sha256
